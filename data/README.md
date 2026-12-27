@@ -13,4 +13,5 @@ cp /tmp/AcmeTrace/data/job_trace/trace_*.csv data/
 `data/alibaba/openb_*.csv` are the `openb` GPU-sharing trace files from
 https://github.com/alibaba/clusterdata (Alibaba GPU trace v2023, used by
 Weng et al., "Beware of Fragmentation", ATC '23), included here for reproducibility;
-see that repository for its license and attribution terms.
+they are not covered by this repository's MIT license. The upstream repository
+states no license for them and asks users to cite the paper.

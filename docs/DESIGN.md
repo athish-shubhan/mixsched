@@ -40,10 +40,20 @@ the same instant.
   queueing delay includes waiting for the members before it.
 - **Preemption** happens only when the inference pool reclaims lent GPUs.
   Training loses the work since its last checkpoint (every 30 minutes) plus a
-  300 s restart; eval and debug restart from scratch.
+  300 s restart (owed once, however often it is preempted before the next
+  checkpoint); eval and debug restart from scratch; for every class the wait and
+  redone work count as queueing delay. A lease ends by the inference tick (every
+  300 s) that would reclaim it.
 - **Estimates**: backfill and lease decisions use each job's actual runtime
   as its estimate, which is optimistic (real schedulers see user-supplied
-  limits).
+  limits). Leases and predictive reclaim also see the exact inference demand
+  function that generates the load.
+- **Checks**: one GPU with Poisson arrivals and exponential runtimes (M/M/1)
+  matches the textbook mean wait within 5% (`sim/queueing_test.go`). There is
+  no fairness or anti-starvation rule.
+- **Measured numbers** for lending and MixSched predate four fixes of 25 Dec
+  (stacked restart overhead, eval and training delay after a kill not counted, leases up to
+  300 s past reclaim) and have not been re-measured.
 
 ## 3. Policies
 
@@ -52,10 +62,14 @@ the same instant.
 | fifo | strict FIFO (head-of-line blocking) | first fit | dedicated, replicas kept warm | n/a |
 | binpack | best-effort FIFO (a blocked job does not block later ones) | best fit | dedicated, replicas kept warm | n/a |
 | kueue | best-effort FIFO | least allocated (kube-scheduler default) | lends idle GPUs to any job | newest first |
+| kueue-binpack | best-effort FIFO | best fit | lends idle GPUs to any job | newest first |
 | mixsched | evals first, then by submit time | fragmentation-aware | lends idle GPUs only to evals that will finish before forecast demand returns | least work lost since checkpoint |
 
 `kueue` is a model of Kueue's BestEffortFIFO queueing with borrowing and
-reclaim plus default kube-scheduler scoring, not Kueue itself.
+reclaim plus default kube-scheduler scoring, not Kueue itself. The results
+call it "lending + spread". `kueue-binpack` ("lending + binpack") changes only
+the placement: it is the stronger baseline, and training waits less under it than under
+MixSched (measured before the 25 Dec simulator fixes; not re-measured).
 
 MixSched's mechanisms, each switchable for ablation:
 
@@ -72,7 +86,9 @@ MixSched's mechanisms, each switchable for ablation:
   ahead, so replicas are warm when demand arrives;
 - **EASY reservation** for the oldest blocked training gang is implemented
   but off by default: it lengthened training queues on both Seren windows
-  tested (the ablation `mixsched+resv`).
+  tested when it was added (the ablation `mixsched+resv`); in the current
+  single replays it shortens them on one window and lengthens them on the other
+  (measured before the 25 Dec simulator fixes; not re-measured).
 
 ### On Kubernetes: a scheduler-framework plugin
 
@@ -85,12 +101,16 @@ with `app.NewSchedulerCommand(app.WithPlugin(...))`):
 - **Score**: minus the increase in stranded GPUs a placement causes, weighted
   by the GPU demand of each job size (the simulator's `fragDelta`). Breaking
   a fully free node costs the most; filling a node exactly costs nothing.
-- **PreFilter + Permit**: gang scheduling. Pods with the same
+- **PreFilter, Reserve and Permit**: gang scheduling. Pods with the same
   `mixsched.io/gang` label wait at Permit until `mixsched.io/gang-size` of
-  them hold reservations, then all bind; on a 30 s timeout every waiting
-  member is rejected and its reservation released. PreFilter turns a gang away
-  early when the cluster does not have enough free GPUs for its unplaced
-  members, so partial gangs do not sit on GPUs.
+  them hold reservations, then all bind. The decision is in `gang/`, without
+  Kubernetes types. It counts whole slots per node, not free GPUs, because
+  GPUs scattered over nodes cannot take an 8-GPU pod. If a gang can no longer
+  be completed it gives up its reservations at once, and on the 30 s timeout
+  Unreserve releases the whole gang, not only the pod that timed out. In a
+  model test with two gangs competing for four nodes, the old rule (count free
+  GPUs) had to wait for a timeout in 1,194 of 2,000 random orders, this one in
+  none.
 
 Three scheduler profiles are compared (`k8s/config/`): the default
 kube-scheduler (LeastAllocated spreading), GPU bin packing (NodeResourcesFit
@@ -130,7 +150,9 @@ demand reaches 130% of capacity; tasks that do not fit are dropped. Policies:
 random, dot-product, GPU clustering, GPU packing, best-fit, MixSched's
 whole-GPU fragmentation score, and FGD re-implemented from the paper (the
 fragment of a node for each task class, weighted by the class's popularity;
-each task goes to the node and GPU that increase it least).
+each task goes to the node and GPU that increase it least). The paper's figure 8
+example is a unit test. The Alibaba files are not under this repository's
+license; see `data/README.md`.
 
 ## 4. Metrics
 
@@ -146,6 +168,16 @@ each task goes to the node and GPU that increase it least).
 
 ## 5. Validity threats
 
+- **Queueing is not validated.** At the real cluster size the simulator shows
+  almost none, while the trace records an eval queue p99 of 1.2 h. Only the
+  order of the policies is meant to be read from the results.
+- **Results at 200 nodes are sensitive.** Moving submit times by up to 60 s
+  changes bin packing's eval p99 from 2.8 to 9.6 h. Single replays in the
+  ablation tables of SUMMARY.md cannot rank close variants; the shifted
+  replays (`-jitter 60 -seeds 10`) do better, but a shift also separates jobs
+  that were submitted in the same second (64% of the jobs on days 112-126). Ten
+  replays can therefore agree with each other and still differ from the trace,
+  as they do for eval sharing.
 - **Synthetic inference load** sits on its own pool; the interaction with
   training depends entirely on its shape.
 - **Perfect runtime estimates** for backfill and leases.
@@ -160,7 +192,7 @@ each task goes to the node and GPU that increase it least).
   fragmentation scoring and gangs run in kube-scheduler; lending inference
   GPUs, leases and reclaim are only in the simulator. No Kueue
   ClusterQueues were configured.
-- **kube-scheduler samples nodes.** With `percentageOfNodesToScore` unset it scores 50% minus 1% per 125 nodes of the feasible nodes (42% at 1,000, 10% at 5,000), from a rotating start. The simulator scores every node, so placement fidelity held at 1,000 nodes and broke at 5,000 (500 whole nodes in the simulator, 0 to 13 in kube-scheduler). The 5,000-node KWOK rows are one seed.
+- **kube-scheduler samples nodes.** With `percentageOfNodesToScore` unset it scores 50% minus 1% per 125 nodes of the feasible nodes (42% at 1,000, 10% at 5,000), from a rotating start. The simulator scores every node, so the match at 1,000 nodes should not be expected to hold for larger clusters. Larger ones are not measured.
 - **KWOK measures the control plane, not GPUs.** Pods bind but never run, so
   the KWOK numbers are scheduler throughput, decision latency and placement,
   on a 2-vCPU box shared with etcd, the apiserver and KWOK.
@@ -175,14 +207,13 @@ each task goes to the node and GPU that increase it least).
 - *How does gang admission interact with preemption?* A gang is admitted only
   when all its GPUs fit at once (no partial starts). Reclaim never preempts
   training in MixSched's default because only evals borrow inference GPUs; in
-  the lend-to-all ablation, reclaim kills borrowers including gangs and the
-  lost GPU-hours show the cost.
+  lending + binpack, which has no leases, reclaim kills borrowers including
+  gangs, and the lost GPU-hours show the cost.
 - *How do you define fragmentation?* Free GPUs on partially used nodes that an
   8-GPU job cannot use, over all free GPUs (time-averaged). The placement
   score is the expected stranded capacity weighted by the job-size mix.
 - *What if a reclaim misses its deadline?* Replicas start late, the SLO
   counts the unmet replica-seconds, and the 120 s model load is why
-  predictive reclaim exists; leases keep evals from being on those GPUs in
+  predictive reclaim exists; leases keep evals off those GPUs in
   the first place.
-- *Why did bin packing stop packing at 5,000 nodes?* kube-scheduler stops looking for feasible nodes after a percentage of the cluster (adaptive: 10% at 5,000 nodes) and scores only those, starting each cycle where the last one stopped. Every pod is packed within a moving 500-node window, so across the cluster it looks like spreading. Setting `percentageOfNodesToScore: 100` trades scheduling throughput for placement quality; that run was not done.
 - *Why is MixSched's attempt latency higher than the default's?* `scheduling_attempt_duration_seconds` is recorded after the binding cycle, so a gang member's wait at Permit for the rest of its gang is included. The default scheduler has no gangs (its gang pods simply stay unschedulable and are not in the successful-attempt histogram).

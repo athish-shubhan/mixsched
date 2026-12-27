@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KWOK benchmark: for 1,000 and 5,000 fake 8-GPU nodes, fill the cluster to
+# KWOK benchmark: for 1,000 fake 8-GPU nodes (NODES="1000 5000" for more), fill the cluster to
 # 90% of its GPUs with the same job mix under each scheduler configuration
 # (default kube-scheduler, GPU bin packing, MixSched), 3 workload seeds.
 # Writes results/k8s.jsonl. Needs build.sh and fetch.sh first.
@@ -8,7 +8,7 @@ cd "$(dirname "$0")/../.."
 BIN=${BIN:-$PWD/bin/k8s}
 W=${W:-/var/lib/mixsched-k8s}
 OUT=${OUT:-results/k8s.jsonl}
-NODES=${NODES:-"1000 5000"}
+NODES=${NODES:-1000}
 SEEDS=${SEEDS:-"1 2 3"}
 CONFIGS=${CONFIGS:-"default binpack mixsched"}
 : > "$OUT"

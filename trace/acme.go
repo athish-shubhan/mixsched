@@ -10,7 +10,9 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -143,5 +145,21 @@ func Window(jobs []Job, fromDay, days float64) []Job {
 			out = append(out, j)
 		}
 	}
+	return out
+}
+
+// Jitter returns a copy of the jobs with every submit time moved by a uniform
+// 0 to max seconds. A cluster near its limit reacts strongly to such shifts,
+// so one replay says little about a policy.
+func Jitter(jobs []Job, max float64, seed uint64) []Job {
+	out := slices.Clone(jobs)
+	if max <= 0 {
+		return out
+	}
+	rng := rand.New(rand.NewPCG(seed, 60))
+	for i := range out {
+		out[i].Submit += rng.Float64() * max
+	}
+	sort.SliceStable(out, func(a, b int) bool { return out[a].Submit < out[b].Submit })
 	return out
 }

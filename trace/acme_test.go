@@ -28,3 +28,26 @@ func TestLoadAcme(t *testing.T) {
 		t.Fatalf("%+v", jobs)
 	}
 }
+
+func TestJitter(t *testing.T) {
+	jobs := []Job{{Name: "a", Submit: 0}, {Name: "b", Submit: 1}, {Name: "c", Submit: 500}}
+	x, y := Jitter(jobs, 60, 1), Jitter(jobs, 60, 1)
+	moved := map[string]float64{}
+	for i := range x {
+		if x[i].Name != y[i].Name || x[i].Submit != y[i].Submit {
+			t.Fatal("same seed, different shifts")
+		}
+		if i > 0 && x[i].Submit < x[i-1].Submit {
+			t.Fatal("not in order")
+		}
+		moved[x[i].Name] = x[i].Submit
+	}
+	for _, j := range jobs {
+		if d := moved[j.Name] - j.Submit; d <= 0 || d >= 60 {
+			t.Errorf("%s moved by %.1f s", j.Name, d)
+		}
+	}
+	if jobs[0].Submit != 0 || Jitter(jobs, 0, 1)[1].Submit != 1 {
+		t.Error("the input changed, or no jitter moved a job")
+	}
+}

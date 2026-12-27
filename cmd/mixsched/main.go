@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,8 +33,10 @@ func main() {
 	nodes := flag.Int("nodes", 302, "general-pool 8-GPU nodes (Kalos had 302, Seren 286)")
 	from := flag.Float64("from-day", 0, "first day of the replay window")
 	days := flag.Float64("days", 0, "days to replay (0 = whole trace)")
-	policies := flag.String("policies", "fifo,binpack,kueue,mixsched", "comma list (ablations: mixsched-nofrag, mixsched+resv, -noshare, -nobatch, -lendall, -newest, -nopredict, -nolease, -noevalfirst)")
+	policies := flag.String("policies", "fifo,binpack,kueue,mixsched", "comma list; recorded = the delays in the trace (ablations: mixsched-nofrag, mixsched+resv, -noshare, -nobatch, -lendall, -newest, -nopredict, -nolease, -noevalfirst)")
 	inferPeak := flag.Int("infer-peak", 384, "peak inference demand in GPUs (synthetic diurnal serving load)")
+	jitter := flag.Float64("jitter", 0, "move every submit time by a uniform 0 to this many seconds")
+	seeds := flag.Int("seeds", 1, "with -jitter: replays per policy, each with its own shifts (the same for every policy)")
 	out := flag.String("out", "", "append JSON lines here (default stdout)")
 	flag.Parse()
 
@@ -60,22 +63,37 @@ func main() {
 		w = f
 	}
 	enc := json.NewEncoder(w)
+	if slices.Contains(strings.Split(*policies, ","), "recorded") {
+		r := sim.Recorded(jobs, *nodes*8+*inferPeak, horizon)
+		if err := enc.Encode(struct {
+			sim.Result
+			Trace   string  `json:"trace"`
+			FromDay float64 `json:"from_day"`
+		}{r, *path, *from}); err != nil {
+			log.Fatal(err)
+		}
+	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, runtime.NumCPU())
-	for _, name := range strings.Split(*policies, ",") {
+	sem := make(chan struct{}, runtime.GOMAXPROCS(0))
+	names := strings.Split(*policies, ",")
+	for i := range len(names) * *seeds {
+		name, seed := names[i%len(names)], i/len(names)+1
+		if name == "recorded" {
+			continue
+		}
 		f, err := sim.Ablation(name)
 		if err != nil {
 			log.Fatal(err)
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(name string, f sim.Features) {
+		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
 			cfg := sim.DefaultConfig()
 			cfg.InferPeakGPUs = *inferPeak
-			js := append([]trace.Job(nil), jobs...)
+			js := trace.Jitter(jobs, *jitter, uint64(seed))
 			t0 := time.Now()
 			r := sim.New(cfg, f, name, *nodes).Run(js, horizon)
 			mu.Lock()
@@ -84,11 +102,13 @@ func main() {
 				Trace   string  `json:"trace"`
 				FromDay float64 `json:"from_day"`
 				WallSec float64 `json:"wall_sec"`
-			}{r, *path, *from, time.Since(t0).Seconds()})
+				Jitter  float64 `json:"jitter_s,omitempty"`
+				Seed    int     `json:"seed,omitempty"`
+			}{r, *path, *from, time.Since(t0).Seconds(), *jitter, seed})
 			fmt.Fprintf(os.Stderr, "%-18s alloc=%.3f eff=%.3f frag=%.3f evalQ p50/p99=%.0f/%.0fs trainQ p50/p99=%.0f/%.0fs slowdown=%.2f inferSLO=%.4f lost=%.0f GPUh (%d preemptions) done=%d/%d (%.1fs)\n",
 				name, r.AllocRatio, r.EffectiveUtil, r.Fragmentation, r.EvalQueueP50, r.EvalQueueP99, r.TrainQueueP50, r.TrainQueueP99, r.TrainSlowdownMean, r.InferSLO, r.PreemptLostGPUh, r.Preemptions, r.Finished, r.Jobs, time.Since(t0).Seconds())
 			mu.Unlock()
-		}(name, f)
+		}()
 	}
 	wg.Wait()
 }
@@ -143,7 +163,7 @@ func fgd(args []string) {
 	enc := json.NewEncoder(w)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, runtime.NumCPU())
+	sem := make(chan struct{}, runtime.GOMAXPROCS(0))
 	for _, p := range strings.Split(*policies, ",") {
 		for s := 1; s <= *seeds; s++ {
 			wg.Add(1)

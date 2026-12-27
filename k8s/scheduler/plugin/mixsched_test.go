@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -35,5 +36,52 @@ func TestEvalFirst(t *testing.T) {
 	}
 	if !m.Less(qpi("train", now), qpi("train", now.Add(time.Second))) {
 		t.Fatal("same class: arrival order")
+	}
+}
+
+type fakeWaiting struct {
+	framework.WaitingPod
+	pod      *v1.Pod
+	rejected bool
+}
+
+func (w *fakeWaiting) GetPod() *v1.Pod       { return w.pod }
+func (w *fakeWaiting) Reject(string, string) { w.rejected = true }
+
+type fakeHandle struct {
+	framework.Handle
+	waiting []*fakeWaiting
+}
+
+func (h *fakeHandle) IterateOverWaitingPods(f func(framework.WaitingPod)) {
+	for _, w := range h.waiting {
+		f(w)
+	}
+}
+
+func gangPod(ns, gang string) *v1.Pod {
+	p := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns}}
+	if gang != "" {
+		p.Labels = map[string]string{LabelGang: gang, LabelGangSize: "3"}
+	}
+	return p
+}
+
+// kube-scheduler times out one waiting pod at a time. The rest of its gang must
+// go with it, and nobody else.
+func TestATimeoutReleasesTheWholeGang(t *testing.T) {
+	h := &fakeHandle{waiting: []*fakeWaiting{{pod: gangPod("a", "g")}, {pod: gangPod("a", "g")}, {pod: gangPod("a", "other")}, {pod: gangPod("b", "g")}, {pod: gangPod("a", "")}}}
+	m := &MixSched{h: h}
+	m.Unreserve(context.Background(), nil, gangPod("a", ""), "")
+	for i, w := range h.waiting {
+		if w.rejected {
+			t.Fatalf("pod %d was rejected because a pod without a gang was", i)
+		}
+	}
+	m.Unreserve(context.Background(), nil, gangPod("a", "g"), "")
+	for i, want := range []bool{true, true, false, false, false} {
+		if h.waiting[i].rejected != want {
+			t.Errorf("waiting pod %d: rejected %v, want %v", i, h.waiting[i].rejected, want)
+		}
 	}
 }

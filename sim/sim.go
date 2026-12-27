@@ -21,7 +21,7 @@ type Features struct {
 	Preempt           string // victim order when inference reclaims: "newest" | "checkpoint"
 	PredictiveReclaim bool   // size inference for demand one model-load time ahead
 	LeaseAware        bool   // lend an idle inference GPU only to work expected to finish before demand returns
-	EvalFirst         bool   // evaluation jobs are ordered ahead of other pending work (the reservation still protects training gangs)
+	EvalFirst         bool   // evaluation jobs are ordered ahead of other pending work
 }
 
 type Config struct {
@@ -55,6 +55,7 @@ type run struct {
 	gpus      int
 	nodes     int
 	work      float64 // remaining seconds of work at full speed
+	reload    float64 // restart overhead still to be served before work resumes
 	submit    float64
 	readyAt   float64
 	start     float64 // current start (after a preemption: the restart)
@@ -70,6 +71,8 @@ type run struct {
 	borrowing bool // placed on inference-pool nodes
 	finishAt  float64
 	preempts  int
+	planned   float64 // run time from the first start if never preempted
+	delayAt   int     // index of the first member's entry in its class's delays
 }
 
 type event struct {
@@ -114,7 +117,7 @@ type Sim struct {
 	inferTarget int
 	inferRuns   []*run
 	lendAt      float64
-	lendVal     float64
+	lend        map[int]float64 // GPUs asked for -> how long they can be lent, at lendAt
 
 	// metrics
 	lastT       float64
@@ -159,7 +162,7 @@ type Result struct {
 
 func New(cfg Config, f Features, name string, generalNodes int) *Sim {
 	inferNodes := int(math.Ceil(float64(cfg.InferPeakGPUs) / float64(cfg.GPUsPer)))
-	s := &Sim{Cfg: cfg, F: f, Name: name, C: NewCluster(generalNodes, inferNodes, cfg.GPUsPer, cfg.RackSize, cfg.ShareMax), batch: map[string]*run{}, active: map[*run]struct{}{}}
+	s := &Sim{Cfg: cfg, F: f, Name: name, C: NewCluster(generalNodes, inferNodes, cfg.GPUsPer, cfg.RackSize, cfg.ShareMax), lendAt: -1, batch: map[string]*run{}, active: map[*run]struct{}{}}
 	return s
 }
 
@@ -168,6 +171,23 @@ func (s *Sim) inferDemandAt(t float64) int {
 	x := 0.5 - 0.5*math.Cos(2*math.Pi*math.Mod(t, 86400)/86400)
 	f := s.Cfg.InferMinFrac + (1-s.Cfg.InferMinFrac)*x
 	return int(math.Round(f * float64(s.Cfg.InferPeakGPUs)))
+}
+
+const tick = 300.0 // s between resizes of the inference pool
+
+// targetAt is the number of replicas the tick at time t asks for. Leases and
+// reclaim both use it.
+func (s *Sim) targetAt(t float64) int {
+	if s.F.DedicatedInfer {
+		// a dedicated pool keeps every replica warm: no reload on the
+		// morning ramp, idle GPUs at night
+		return s.Cfg.InferPeakGPUs
+	}
+	n := s.inferDemandAt(t)
+	if s.F.PredictiveReclaim {
+		n = max(n, s.inferDemandAt(t+s.Cfg.InferLoad+tick))
+	}
+	return n
 }
 
 func (s *Sim) push(e event) { heap.Push(&s.q, e) }
@@ -180,7 +200,7 @@ func (s *Sim) Run(jobs []trace.Job, horizon float64) Result {
 	for i := range jobs {
 		s.push(event{t: jobs[i].Submit, kind: 0, job: &jobs[i]})
 	}
-	for t := 0.0; t <= horizon; t += 300 {
+	for t := 0.0; t <= horizon; t += tick {
 		s.push(event{t: t, kind: 2})
 	}
 	for s.q.Len() > 0 {
@@ -194,17 +214,7 @@ func (s *Sim) Run(jobs []trace.Job, horizon float64) Result {
 				s.finish(e.r)
 			}
 		case 2:
-			s.inferTarget = s.inferDemandAt(s.now)
-			if s.F.DedicatedInfer {
-				// a dedicated pool keeps every replica warm: no reload on the
-				// morning ramp, idle GPUs at night
-				s.inferTarget = s.Cfg.InferPeakGPUs
-			}
-			if s.F.PredictiveReclaim {
-				if n := s.inferDemandAt(s.now + s.Cfg.InferLoad + 300); n > s.inferTarget {
-					s.inferTarget = n
-				}
-			}
+			s.inferTarget = s.targetAt(s.now)
 		}
 		// drain events at the same instant before scheduling
 		if s.q.Len() > 0 && s.q[0].t == e.t {
@@ -299,6 +309,12 @@ func (s *Sim) finish(r *run) {
 	delete(s.active, r)
 	s.release(r)
 	s.finished++
+	// a killed run waits again and redoes work: that is delay too
+	if d := s.delaysOf(r.class); d != nil && r.preempts > 0 {
+		for i := range r.jobs {
+			(*d)[r.delayAt+i] += s.now - r.first - r.planned
+		}
+	}
 	if r.class == trace.Training {
 		for _, j := range r.jobs {
 			s.trainSlow = append(s.trainSlow, (s.now-j.Submit)/j.Duration)
@@ -309,7 +325,23 @@ func (s *Sim) finish(r *run) {
 	}
 }
 
+// delaysOf returns the delay list of a class, or nil for inference.
+func (s *Sim) delaysOf(c trace.Class) *[]float64 {
+	switch c {
+	case trace.Training:
+		return &s.trainDelays
+	case trace.Eval:
+		return &s.evalDelays
+	case trace.Debug:
+		return &s.debugDelays
+	}
+	return nil
+}
+
 func (s *Sim) release(r *run) {
+	if r.borrowing {
+		s.lendAt = -1
+	}
 	for _, p := range r.place {
 		g := &s.C.Nodes[p.Node].gpu[p.GPU]
 		if r.shared {
@@ -350,10 +382,15 @@ func (s *Sim) startRun(r *run, place []Placement, shared bool) {
 	for _, p := range place {
 		if s.C.Nodes[p.Node].Pool == "inference" && r.class != trace.Inference {
 			r.borrowing = true
+			s.lendAt = -1
 		}
 	}
-	if r.first < 0 {
+	first := r.first < 0
+	if first {
 		r.first = s.now
+		if d := s.delaysOf(r.class); d != nil {
+			r.delayAt = len(*d)
+		}
 		off := 0.0
 		for i, j := range r.jobs {
 			d := s.now - j.Submit
@@ -382,10 +419,13 @@ func (s *Sim) startRun(r *run, place []Placement, shared bool) {
 	}
 	// Interference is charged to the job that joins an occupied GPU (an
 	// approximation: the incumbent's slowdown is not modelled).
-	dur := r.work
+	dur := r.reload + r.work
 	r.slowed = joined
 	if joined {
 		dur *= s.Cfg.SharePenalty
+	}
+	if first {
+		r.planned = dur
 	}
 	r.finishAt = s.now + dur
 	r.epoch++
@@ -396,23 +436,14 @@ func (s *Sim) startRun(r *run, place []Placement, shared bool) {
 
 // preempt stops a running job; work since its last checkpoint is lost.
 func (s *Sim) preempt(r *run) {
-	elapsed := s.now - r.start
-	speed := 1.0
-	if r.slowed {
-		speed = 1 / s.Cfg.SharePenalty
+	lost := s.lostIfPreempted(r)
+	if r.class == trace.Training { // eval and debug restart from scratch
+		if ck := s.checkpointed(r); ck > 0 {
+			r.work -= ck - r.reload
+		}
+		r.reload = s.Cfg.RestartOverhead
 	}
-	var lost float64
-	switch r.class {
-	case trace.Training:
-		ck := math.Floor(elapsed/s.Cfg.CkptInterval) * s.Cfg.CkptInterval
-		lost = elapsed - ck
-		r.work -= ck * speed
-		r.work += s.Cfg.RestartOverhead
-		lost += s.Cfg.RestartOverhead
-	default:
-		lost = elapsed // eval/debug restart from scratch
-	}
-	s.lostGPUSec += lost * float64(r.gpus)
+	s.lostGPUSec += lost
 	s.preemptions++
 	r.preempts++
 	s.release(r)
@@ -441,18 +472,23 @@ func (s *Sim) eligibleNode(n *Node, r *run) bool {
 		if s.F.LeaseAware {
 			// The serving demand curve is forecastable: only lend for as long
 			// as the pool will not need these GPUs back.
-			return r.work*s.Cfg.SharePenalty <= s.lendHorizon()
+			return (r.reload+r.work)*s.Cfg.SharePenalty <= s.lendHorizon(r.gpus)
 		}
 		return true
 	}
 	return r.class != trace.Inference // replicas live in the inference pool, which may lend out idle GPUs
 }
 
-// lendHorizon is how long the inference pool can lend its currently idle
-// GPUs before forecast demand needs them back (cached per instant).
-func (s *Sim) lendHorizon() float64 {
-	if s.lendAt == s.now && s.lendAt > 0 {
-		return s.lendVal
+// lendHorizon is how long the inference pool can lend one more run its idle
+// GPUs before forecast demand needs them back. It is cached until time moves
+// or the set of borrowers changes: two runs started in the same pass must not
+// both count on the same spare GPUs.
+func (s *Sim) lendHorizon(gpus int) float64 {
+	if h, ok := s.lend[gpus]; ok && s.lendAt == s.now {
+		return h
+	}
+	if s.lendAt != s.now {
+		s.lend, s.lendAt = map[int]float64{}, s.now
 	}
 	pool := 0
 	for _, n := range s.C.Nodes {
@@ -460,19 +496,24 @@ func (s *Sim) lendHorizon() float64 {
 			pool += len(n.gpu)
 		}
 	}
-	borrowed := 0
+	lent := map[Placement]bool{} // two evaluations on one GPU borrow one GPU
 	for r := range s.active {
 		if r.borrowing {
-			borrowed += r.gpus
+			for _, p := range r.place {
+				lent[p] = true
+			}
 		}
 	}
+	// reclaim happens only at inference ticks: the lease ends by the first tick
+	// whose target no longer leaves room
 	h := 0.0
-	for ; h < 6*3600; h += 300 {
-		if s.inferDemandAt(s.now+h+s.Cfg.InferLoad)+borrowed+1 > pool {
+	for t := math.Floor(s.now/tick) * tick; h < 6*3600; t += tick {
+		if s.targetAt(math.Max(t, s.now))+len(lent)+gpus > pool {
 			break
 		}
+		h = math.Min(t+tick-s.now, 6*3600)
 	}
-	s.lendAt, s.lendVal = s.now, h
+	s.lend[gpus] = h
 	return h
 }
 
@@ -641,7 +682,7 @@ func (s *Sim) schedule() {
 		}
 		// EASY backfill: a job may use reserved nodes only if it ends before the reservation.
 		bl := blocked
-		if resvNodes != nil && !(s.now+r.work*s.Cfg.SharePenalty <= resvT) {
+		if resvNodes != nil && !(s.now+(r.reload+r.work)*s.Cfg.SharePenalty <= resvT) {
 			bl = resvNodes
 		}
 		pl, shared := s.place(r, bl)
@@ -739,44 +780,83 @@ func (s *Sim) scheduleInference() {
 	}
 }
 
-// reclaim preempts borrowers on inference-pool nodes until n GPUs are free there.
+// reclaim preempts borrowers on inference-pool nodes until n GPUs are free
+// there. A GPU that two evaluations share is free only when both are gone, so
+// they are one victim.
 func (s *Sim) reclaim(n int) bool {
-	var victims []*run
+	type victim struct {
+		runs  []*run
+		lost  float64
+		start float64
+	}
+	onGPU := map[Placement][]*run{}
+	var borrowers []*run
 	for r := range s.active {
 		if r.borrowing {
-			victims = append(victims, r)
+			borrowers = append(borrowers, r)
 		}
 	}
-	sort.Slice(victims, func(i, j int) bool { return victims[i].id < victims[j].id }) // determinism
-	if len(victims) == 0 {
-		return false
-	}
-	lost := func(r *run) float64 {
-		el := s.now - r.start
-		if r.class == trace.Training {
-			el = el - math.Floor(el/s.Cfg.CkptInterval)*s.Cfg.CkptInterval + s.Cfg.RestartOverhead
+	sort.Slice(borrowers, func(i, j int) bool { return borrowers[i].id < borrowers[j].id }) // determinism
+	var victims []*victim
+	for _, r := range borrowers {
+		if r.shared {
+			onGPU[r.place[0]] = append(onGPU[r.place[0]], r)
+			if len(onGPU[r.place[0]]) > 1 {
+				continue
+			}
 		}
-		return el * float64(r.gpus)
+		victims = append(victims, &victim{runs: []*run{r}})
 	}
-	switch s.F.Preempt {
-	case "checkpoint":
-		sort.Slice(victims, func(i, j int) bool { return lost(victims[i]) < lost(victims[j]) })
-	default: // newest first
-		sort.Slice(victims, func(i, j int) bool { return victims[i].start > victims[j].start })
+	for _, v := range victims {
+		if r := v.runs[0]; r.shared {
+			v.runs = onGPU[r.place[0]]
+		}
+		for _, r := range v.runs {
+			v.lost += s.lostIfPreempted(r)
+			v.start = math.Max(v.start, r.start)
+		}
 	}
+	sort.SliceStable(victims, func(i, j int) bool {
+		if s.F.Preempt == "checkpoint" {
+			return victims[i].lost < victims[j].lost
+		}
+		return victims[i].start > victims[j].start // newest first
+	})
 	freed := 0
 	for _, v := range victims {
 		if freed >= n {
 			break
 		}
-		for _, p := range v.place {
-			if s.C.Nodes[p.Node].Pool == "inference" {
+		place := v.runs[0].place
+		for _, r := range v.runs {
+			s.preempt(r)
+		}
+		for _, p := range place {
+			if s.C.Nodes[p.Node].Pool == "inference" && s.C.Nodes[p.Node].gpu[p.GPU] == free {
 				freed++
 			}
 		}
-		s.preempt(v)
 	}
 	return freed > 0
+}
+
+// checkpointed is the part of a training run's current segment that is saved.
+// Training never shares a GPU, so wall time is work time.
+func (s *Sim) checkpointed(r *run) float64 {
+	return math.Floor((s.now-r.start)/s.Cfg.CkptInterval) * s.Cfg.CkptInterval
+}
+
+// lostIfPreempted is the GPU time a run would lose now.
+func (s *Sim) lostIfPreempted(r *run) float64 {
+	el := s.now - r.start
+	if r.class == trace.Training {
+		ck := s.checkpointed(r)
+		el += s.Cfg.RestartOverhead - ck
+		if ck == 0 {
+			el -= r.reload // that reload was already counted by the last preemption
+		}
+	}
+	return el * float64(r.gpus)
 }
 
 func pct(xs []float64, q float64) float64 {
@@ -814,4 +894,25 @@ func (s *Sim) result(jobs int, horizon float64) Result {
 		r.InferSLO = 1 - s.inferShort/s.inferDemand
 	}
 	return r
+}
+
+// Recorded is what the real cluster did with these jobs, from the trace: the
+// same delay metrics as a simulated policy, so that the two can be compared.
+// The other fields are not known.
+func Recorded(jobs []trace.Job, gpus int, horizon float64) Result {
+	var eval, train, debug, slow []float64
+	for _, j := range jobs {
+		switch j.Class {
+		case trace.Eval:
+			eval = append(eval, j.QueuedOrig)
+		case trace.Training:
+			train = append(train, j.QueuedOrig)
+			slow = append(slow, (j.QueuedOrig+j.Duration)/j.Duration)
+		case trace.Debug:
+			debug = append(debug, j.QueuedOrig)
+		}
+	}
+	return Result{Policy: "recorded", Jobs: len(jobs), Finished: len(jobs), DaysSimulated: horizon / 86400, GPUs: gpus,
+		EvalQueueP50: pct(eval, 0.5), EvalQueueP99: pct(eval, 0.99), EvalQueueMean: mean(eval),
+		TrainQueueP50: pct(train, 0.5), TrainQueueP99: pct(train, 0.99), TrainSlowdownMean: mean(slow), DebugQueueP99: pct(debug, 0.99)}
 }

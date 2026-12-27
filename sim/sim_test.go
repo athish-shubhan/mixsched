@@ -81,8 +81,8 @@ func TestCheckpointLoss(t *testing.T) {
 	if s.lostGPUSec != want {
 		t.Fatalf("lost %v GPU-s, want %v", s.lostGPUSec, want)
 	}
-	if r.work != 10000-3600+s.Cfg.RestartOverhead {
-		t.Fatalf("remaining work %v", r.work)
+	if left := r.reload + r.work; left != 10000-3600+s.Cfg.RestartOverhead {
+		t.Fatalf("remaining work %v", left)
 	}
 }
 
@@ -126,5 +126,106 @@ func TestDeterministic(t *testing.T) {
 	b := New(DefaultConfig(), Policies["mixsched"], "m", 3).Run(append([]trace.Job(nil), jobs...), 20000)
 	if a != b {
 		t.Fatalf("non-deterministic:\n%+v\n%+v", a, b)
+	}
+}
+
+// Evaluations that start in the same pass must not all count on the same
+// spare GPUs of the inference pool.
+func TestLendingInOnePassLeavesRoomForDemand(t *testing.T) {
+	c := DefaultConfig()
+	c.InferPeakGPUs, c.InferMinFrac = 8, 0
+	f := Policies["mixsched"]
+	f.ShareEval, f.BatchEval = false, false
+	s := New(c, f, "t", 0) // only the inference node
+	s.now, s.lastT = 1, 1
+	const work = 3 * 3600
+	for i := range 8 {
+		j := job(i, trace.Eval, 1, 1, work, "u")
+		s.submit(&j)
+	}
+	s.schedule()
+	lent := s.C.AllocatedGPUs()
+	if lent == 0 {
+		t.Fatal("nothing was lent: the pool is idle at midnight")
+	}
+	if need := s.inferDemandAt(s.now + work); lent+need > 8 {
+		t.Fatalf("%d GPUs lent for three hours, %d needed then, the pool has 8", lent, need)
+	}
+}
+
+// A GPU shared by two evaluations is free only when both are gone.
+func TestReclaimFreesASharedGPU(t *testing.T) {
+	c := DefaultConfig()
+	c.InferPeakGPUs, c.InferMinFrac = 8, 0
+	for _, order := range []string{"newest", "checkpoint"} {
+		f := Policies["mixsched"]
+		f.Preempt, f.LeaseAware = order, false
+		s := New(c, f, "t", 0)
+		for i := range 16 { // two on each of the eight GPUs
+			s.now = float64(i)
+			r := s.newRun(trace.Eval, 1, 1, 1e6, s.now)
+			j := job(i, trace.Eval, s.now, 1, 1e6, "u")
+			r.jobs = []*trace.Job{&j}
+			s.startRun(r, []Placement{{0, i % 8}}, true)
+		}
+		s.now, s.inferTarget = 100, 1
+		s.scheduleInference()
+		if len(s.inferRuns) != 1 {
+			t.Fatalf("%s: the replica found no GPU after %d preemptions", order, s.preemptions)
+		}
+		if s.preemptions != 2 {
+			t.Fatalf("%s: %d evaluations preempted for one GPU, want the 2 that share it", order, s.preemptions)
+		}
+	}
+}
+
+func TestRecordedUsesTheWaitInTheTrace(t *testing.T) {
+	js := []trace.Job{job(0, trace.Eval, 0, 1, 100, "a"), job(1, trace.Training, 0, 8, 100, "a"), job(2, trace.Training, 0, 8, 100, "a")}
+	js[0].QueuedOrig, js[1].QueuedOrig, js[2].QueuedOrig = 7, 100, 300
+	r := Recorded(js, 8, 86400)
+	if r.EvalQueueP99 != 7 || r.TrainSlowdownMean != 3 || r.TrainQueueP50 != 100 {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// Packing keeps a whole node free for the gang that comes next; spreading does not.
+func TestPackingKeepsANodeFree(t *testing.T) {
+	jobs := []trace.Job{
+		job(0, trace.Training, 0, 4, 1000, "a"),
+		job(1, trace.Training, 1, 2, 1000, "a"),
+		job(2, trace.Training, 2, 8, 100, "b"),
+	}
+	for name, waits := range map[string]bool{"binpack": false, "kueue-binpack": false, "mixsched": false, "kueue": true} {
+		c := cfgNoInfer()
+		r := New(c, Policies[name], name, 2).Run(append([]trace.Job(nil), jobs...), 3000)
+		if got := r.TrainSlowdownMean > 1.5; r.Finished != 3 || got != waits {
+			t.Errorf("%s: the 8-GPU job waits = %v, want %v (%+v)", name, got, waits, r)
+		}
+	}
+}
+
+// Who may borrow idle inference GPUs.
+func TestLendingFollowsThePolicy(t *testing.T) {
+	c := DefaultConfig()
+	c.InferPeakGPUs, c.InferMinFrac = 8, 0
+	for name, want := range map[string][2]int{ // GPUs lent to a training job, to an eval
+		"binpack":          {0, 0},
+		"kueue-binpack":    {1, 1},
+		"mixsched":         {0, 1},
+		"mixsched-lendall": {1, 1},
+	} {
+		for i, class := range []trace.Class{trace.Training, trace.Eval} {
+			f, _ := Ablation(name)
+			f.BatchEval = false
+			s := New(c, f, name, 0) // only the inference node
+			before := s.C.AllocatedGPUs()
+			s.now, s.lastT = 1, 1
+			j := job(0, class, 1, 1, 60, "u")
+			s.submit(&j)
+			s.schedule()
+			if got := s.C.AllocatedGPUs() - before; got != want[i] {
+				t.Errorf("%s: %d GPUs lent to %v, want %d", name, got, class, want[i])
+			}
+		}
 	}
 }

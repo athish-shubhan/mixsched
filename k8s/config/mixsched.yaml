@@ -15,5 +15,7 @@ profiles:
     score:
       enabled: [{name: MixSched, weight: 10}]
       disabled: [{name: NodeResourcesBalancedAllocation}, {name: NodeResourcesFit}]
+    reserve:
+      enabled: [{name: MixSched}]
     permit:
       enabled: [{name: MixSched}]

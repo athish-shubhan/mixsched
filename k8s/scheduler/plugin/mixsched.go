@@ -11,10 +11,17 @@
 //     fully free node costs the most; filling a node exactly costs nothing.
 //   - PreFilter + Permit: gang scheduling. Pods with the same
 //     mixsched.io/gang label wait at Permit until mixsched.io/gang-size of
-//     them hold reservations, then all bind; on timeout every waiting member
-//     is rejected and its reservation released. PreFilter turns a gang away
-//     early when the cluster does not have enough free GPUs left for the
-//     members that are not placed yet, so partial gangs do not sit on GPUs.
+//     them hold reservations, then all bind. kube-scheduler times out and
+//     rejects one waiting pod at a time, so Unreserve rejects the rest of its
+//     gang. PreFilter looks for enough nodes with room for the missing
+//     members; if there are not, the gang gives back what it holds. The rules
+//     are in package gang.
+//
+// Not covered: if one member fails to bind after the gang was let go, those
+// that did bind stay bound. A member that was just rejected still counts as
+// waiting until its own goroutine has run, so a last member that arrives in
+// that moment can bind without it. The room check looks at GPUs only, not at CPU,
+// memory, taints or affinity.
 //
 // Pods without a GPU request are left to the default plugins (score 0 here).
 package plugin
@@ -32,6 +39,7 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/cmd/mixsched-scheduler/gang"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 )
 
@@ -62,6 +70,7 @@ var (
 	_ framework.PreFilterPlugin = &MixSched{}
 	_ framework.ScorePlugin     = &MixSched{}
 	_ framework.PermitPlugin    = &MixSched{}
+	_ framework.ReservePlugin   = &MixSched{}
 )
 
 func New(_ context.Context, _ runtime.Object, h framework.Handle) (framework.Plugin, error) {
@@ -152,11 +161,11 @@ func gangOf(p *v1.Pod) (string, int, bool) {
 }
 
 // members counts gang pods already bound and waiting at Permit.
-func (m *MixSched) members(key, ns, gang string) (bound, waiting int) {
-	sel := labels.SelectorFromSet(labels.Set{LabelGang: gang})
+func (m *MixSched) members(key, ns, name string) (bound, waiting int) {
+	sel := labels.SelectorFromSet(labels.Set{LabelGang: name})
 	if pods, err := m.pods.Pods(ns).List(sel); err == nil {
 		for _, p := range pods {
-			if p.Spec.NodeName != "" && p.DeletionTimestamp == nil {
+			if p.Spec.NodeName != "" && p.DeletionTimestamp == nil && p.Status.Phase != v1.PodSucceeded && p.Status.Phase != v1.PodFailed {
 				bound++
 			}
 		}
@@ -169,26 +178,47 @@ func (m *MixSched) members(key, ns, gang string) (bound, waiting int) {
 	return
 }
 
-// PreFilter rejects a gang member early if the free GPUs in the whole
-// cluster cannot cover the members that still need a place.
+// PreFilter turns a gang member away if the members that still need a place do
+// not fit on the nodes now, and gives back what the gang already holds.
 func (m *MixSched) PreFilter(_ context.Context, _ fwk.CycleState, p *v1.Pod, nodes []fwk.NodeInfo) (*framework.PreFilterResult, *fwk.Status) {
 	key, size, ok := gangOf(p)
 	if !ok {
 		return nil, nil
 	}
 	bound, waiting := m.members(key, p.Namespace, p.Labels[LabelGang])
-	need := int64(size-bound-waiting) * gpuRequest(p)
-	var free int64
+	free := make([]int64, 0, len(nodes))
 	for _, n := range nodes {
-		free += freeGPUs(n)
+		free = append(free, freeGPUs(n))
 	}
-	if free < need {
-		return nil, fwk.NewStatus(fwk.Unschedulable, fmt.Sprintf("gang %s needs %d GPUs for %d members, %d free", key, need, size-bound-waiting, free))
+	if gang.Next(size, bound+waiting, free, gpuRequest(p)) == gang.GiveUp {
+		msg := fmt.Sprintf("gang %s needs room for %d more pods of %d GPUs, there is room for %d", key, size-bound-waiting, gpuRequest(p), gang.Slots(free, gpuRequest(p)))
+		m.rejectWaiting(key, msg)
+		return nil, fwk.NewStatus(fwk.Unschedulable, msg)
 	}
 	return nil, nil
 }
 
 func (m *MixSched) PreFilterExtensions() framework.PreFilterExtensions { return nil }
+
+// rejectWaiting sends the gang's waiting members back to the queue.
+func (m *MixSched) rejectWaiting(key, msg string) {
+	m.h.IterateOverWaitingPods(func(wp framework.WaitingPod) {
+		if k, _, ok := gangOf(wp.GetPod()); ok && k == key {
+			wp.Reject(Name, msg)
+		}
+	})
+}
+
+// Reserve has nothing to do; Unreserve is what the plugin needs.
+func (m *MixSched) Reserve(context.Context, fwk.CycleState, *v1.Pod, string) *fwk.Status { return nil }
+
+// Unreserve runs when a member loses its reservation: a timeout at Permit, a
+// rejection, or a failed bind. The others cannot run without it.
+func (m *MixSched) Unreserve(_ context.Context, _ fwk.CycleState, p *v1.Pod, _ string) {
+	if key, _, ok := gangOf(p); ok {
+		m.rejectWaiting(key, "another member of gang "+key+" was rejected")
+	}
+}
 
 // Permit holds gang members until the whole gang has reservations.
 func (m *MixSched) Permit(_ context.Context, _ fwk.CycleState, p *v1.Pod, _ string) (*fwk.Status, time.Duration) {

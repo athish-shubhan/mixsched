@@ -16,20 +16,30 @@ for r in rows:
     r["nodes"] = (r["gpus"] - 384) // 8  # general-pool nodes (the inference pool is 48 nodes)
     r["window"] = f"{r['trace_name']}, days {int(r['from_day'])}-{int(r['from_day'] + 14)}"
 
-POL = ["fifo", "binpack", "kueue", "mixsched"]
-COL = {"fifo": "#9aa5b1", "binpack": "#5b8def", "kueue": "#e8a33d", "mixsched": "#2bb3a3"}
+POL = ["fifo", "binpack", "kueue", "kueue-binpack", "mixsched"]
+NAME = {"kueue": "lending + spread", "kueue-binpack": "lending + binpack"}
+COL = {"fifo": "#9aa5b1", "binpack": "#5b8def", "kueue": "#e8a33d", "kueue-binpack": "#c75b7a", "mixsched": "#2bb3a3"}
 WHAT = {"mixsched": "(none)", "mixsched-nofrag": "fragmentation-aware placement (spread instead)",
         "mixsched+resv": "(adds EASY reservation for blocked training gangs)", "mixsched-noshare": "eval GPU sharing (MPS)",
         "mixsched-nobatch": "adaptive eval batching (one model load per batch)", "mixsched-lendall": "lend only to evals (lends to all work)",
         "mixsched-newest": "checkpoint-aware victims (newest first)", "mixsched-nopredict": "predictive reclaim",
         "mixsched-nolease": "lease-aware lending", "mixsched-noevalfirst": "eval-first ordering"}
 
+
+
+# Every lending or MixSched number was measured before four simulator fixes.
+def dag(policy):
+    return " †" if policy.startswith(("mixsched", "kueue")) else ""
+
+
 md = ["# MixSched results", "",
       "Trace replay of the public Acme job logs (Hu et al., NSDI '24) on a simulated cluster: real job sizes, types, "
       "submit times and runtimes; simulated placement, queueing, sharing and preemption. The inference fleet is synthetic "
       "(Acme has none): a diurnal demand of 115-384 GPUs on its own 48-node pool. Effective utilization counts GPUs doing "
       "work: training/eval/debug plus inference replicas that serve actual demand (warm idle replicas excluded). "
-      "See docs/DESIGN.md for the model.", ""]
+      "See docs/DESIGN.md for the model.", "",
+      "† depends on MixSched or lending runs made before four simulator bugs were fixed in code on 25 Dec; numbers not re-measured. "
+      "It marks every number in the row, and each marked statement. See README \"Limits\".", ""]
 
 
 def fmt_s(x):
@@ -45,6 +55,18 @@ for r in rows:
     if r["window"] not in windows:
         windows.append(r["window"])
 
+rec = {r["window"]: r for r in rows if r["policy"] == "recorded"}
+if rec:
+    md += ["## Is the simulated queueing realistic?", "",
+           "The trace says how long each job really waited. The real cluster had 286 nodes, other users, failures, quotas and a scheduler nobody has described in detail; "
+           "the simulator has none of that. The first line of each window is the trace, the others are the simulator at the same size.", "",
+           "| window | source | eval queue p50 / p99 | training queue p50 / p99 | training slowdown (mean) |", "|---|---|---|---|---|"]
+    for w, r0 in rec.items():
+        for r in [r0] + [r for r in rows if r["window"] == w and r["nodes"] == 286 and r["policy"] in ("fifo", "binpack", "mixsched")]:
+            md.append(f"| {w} | {'**recorded**' if r is r0 else 'simulated ' + r['policy'] + dag(r['policy'])} | {fmt_s(r['eval_queue_p50_s'])} / {fmt_s(r['eval_queue_p99_s'])} | "
+                      f"{fmt_s(r['train_queue_p50_s'])} / {fmt_s(r['train_queue_p99_s'])} | {r['train_jct_slowdown_mean']:.2f} |")
+    md.append("")
+
 for w in windows:
     rs = [r for r in rows if r["window"] == w and r["policy"] in POL]
     if not rs:
@@ -56,7 +78,7 @@ for w in windows:
         for p in POL:
             for r in rs:
                 if r["nodes"] == n and r["policy"] == p:
-                    md.append(f"| {n} | {p} | {100*r['gpu_allocation_ratio']:.1f}% | {100*r['effective_utilization']:.1f}% | {r['node_fragmentation_ratio']:.3f} | "
+                    md.append(f"| {n} | {NAME.get(p, p)}{dag(p)} | {100*r['gpu_allocation_ratio']:.1f}% | {100*r['effective_utilization']:.1f}% | {r['node_fragmentation_ratio']:.3f} | "
                               f"{fmt_s(r['eval_queue_p50_s'])} / {fmt_s(r['eval_queue_p99_s'])} | {fmt_s(r['train_queue_p50_s'])} / {fmt_s(r['train_queue_p99_s'])} | "
                               f"{r['train_jct_slowdown_mean']:.2f} | {100*r['inference_slo_attainment']:.2f}% | {r['gpu_hours_lost_to_preemption']:.0f} |")
     md.append("")
@@ -67,8 +89,8 @@ for w in windows:
             if not pts:
                 continue
             x = [100 * r["effective_utilization"] for r in pts]
-            axes[0].plot(x, [max(r["eval_queue_p99_s"], 1) / 60 for r in pts], "-o", c=COL[p], label=p)
-            axes[1].plot(x, [max(r["train_jct_slowdown_mean"], 1) for r in pts], "-o", c=COL[p], label=p)
+            axes[0].plot(x, [max(r["eval_queue_p99_s"], 1) / 60 for r in pts], "-o", c=COL[p], label=NAME.get(p, p))
+            axes[1].plot(x, [max(r["train_jct_slowdown_mean"], 1) for r in pts], "-o", c=COL[p])
         axes[0].set_title(f"{w}: eval queueing p99")
         axes[0].set_ylabel("minutes (log)")
         axes[1].set_title(f"{w}: training JCT slowdown (mean)")
@@ -89,9 +111,59 @@ for w in windows:
         for p in WHAT:
             for r in ab:
                 if r["policy"] == p:
-                    md.append(f"| {p} | {WHAT[p]} | {fmt_s(r['eval_queue_p99_s'])} | {fmt_s(r['train_queue_p99_s'])} | "
+                    md.append(f"| {p}{dag(p)} | {WHAT[p]} | {fmt_s(r['eval_queue_p99_s'])} | {fmt_s(r['train_queue_p99_s'])} | "
                               f"{r['train_jct_slowdown_mean']:.2f} | {r['node_fragmentation_ratio']:.3f} | {100*r['inference_slo_attainment']:.2f}% | {r['preemptions']} | {r['gpu_hours_lost_to_preemption']:.0f} |")
         md.append("")
+
+# ---------------------------------------------------------------- the same replays with shifted submit times
+jp = os.path.join(out, "jitter.jsonl")
+if os.path.exists(jp):
+    import statistics as st
+    js = [json.loads(l) for l in open(jp) if l.strip()]
+    J = {(int(r["from_day"]), r["policy"], r["seed"]): r for r in js}
+    fd, sd = sorted({k[0] for k in J}, reverse=True), sorted({k[2] for k in J})
+    order = [q for q in ["binpack", "kueue-binpack", "mixsched", *WHAT] if any(k[1] == q for k in J)]
+    order = list(dict.fromkeys(order))
+    COLS = [("eval_queue_p99_s", "eval queue p99, h", 3600, 1), ("train_queue_p99_s", "training queue p99, h", 3600, 1),
+            ("train_jct_slowdown_mean", "training slowdown", 1, 1), ("gpu_hours_lost_to_preemption", "GPU-h lost", 1, 0),
+            ("inference_slo_attainment", "inference SLO, %", .01, 2)]
+    md += ["## How much of this is chance? Replays with shifted submit times", "",
+           f"Near its limit the cluster reacts strongly to small changes. Here every submit time moves by a random 0 to {js[0]['jitter_s']:.0f} s, {len(sd)} times, with the same shifts for every policy. "
+           "200 general nodes. Cells: median (lowest to highest).", ""]
+    val = lambda d, q, k, u: [J[d, q, s][k] / u for s in sd]
+    for d in fd:
+        md += [f"Seren, days {d}-{d + 14}:", "", "| policy | " + " | ".join(c[1] for c in COLS) + " |", "|---|" + "---|" * len(COLS)]
+        for q in order:
+            md.append(f"| {NAME.get(q, q)}{dag(q)} | " + " | ".join(f"{st.median(v):.{n}f} ({min(v):.{n}f} to {max(v):.{n}f})" for k, _, u, n in COLS for v in [val(d, q, k, u)]) + " |")
+        md.append("")
+    wins = lambda a, b, k: [sum(J[d, a, s][k] < J[d, b, s][k] for s in sd) for d in fd]
+    md += [f"Marks fixed before the first run. Each needs at least 9 of {len(sd)} seeds on both windows (days {fd[0]} / days {fd[1]}):", ""]
+    for what, a, b, k in (("MixSched has a lower eval queue p99 than bin packing", "mixsched", "binpack", "eval_queue_p99_s"),
+                          ("MixSched has a lower training slowdown than bin packing", "mixsched", "binpack", "train_jct_slowdown_mean"),
+                          ("MixSched has a lower training slowdown than lending + binpack", "mixsched", "kueue-binpack", "train_jct_slowdown_mean"),
+                          ("fragmentation-aware placement lowers the training slowdown", "mixsched", "mixsched-nofrag", "train_jct_slowdown_mean"),
+                          ("leases lower the GPU-hours lost", "mixsched", "mixsched-nolease", "gpu_hours_lost_to_preemption")):
+        w = wins(a, b, k)
+        md.append(f"- {'PASS' if min(w) >= 9 else 'FAIL'}: {what}. {w[0]} / {w[1]} of {len(sd)}. \u2020")
+    md.append("")
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.6), sharey=True)
+    show = [q for q in ("binpack", "kueue-binpack", "mixsched") if q in order]
+    for ax, (k, lab, u, _) in zip(axes, (COLS[0], COLS[2])):
+        for i, d in enumerate(fd):
+            for j, q in enumerate(show):
+                y = i * 4 + j
+                v = val(d, q, k, u)
+                ax.plot([min(v), max(v)], [y, y], color=COL[q], lw=2, alpha=.5)
+                ax.plot(v, [y] * len(v), "o", color=COL[q], ms=5, mec="white", mew=.7, label=NAME.get(q, q) if i == 0 else None)
+        ax.set_xlabel(lab + " (one dot per replay)")
+        ax.set_xlim(left=0)
+        ax.grid(axis="x", alpha=.3)
+        ax.spines[["top", "right"]].set_visible(False)
+    axes[0].set_yticks([1, 5], [f"days {d}-{d + 14}" for d in fd])
+    axes[0].invert_yaxis()
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="upper center", ncol=3, frameon=False, fontsize=9)
+    fig.tight_layout(rect=(0, 0, 1, .93))
+    fig.savefig(os.path.join(out, "jitter.png"), dpi=140)
 
 # ---------------------------------------------------------------- Alibaba GPU trace v2023: FGD workload inflation
 fg = os.path.join(out, "fgd.jsonl")
@@ -100,7 +172,7 @@ if os.path.exists(fg):
     rs = [json.loads(l) for l in open(fg) if l.strip()]
     pols = ["random", "dotprod", "clustering", "packing", "bestfit", "mixsched", "fgd"]
     label = {"random": "Random", "dotprod": "Dot-product", "clustering": "GPU clustering", "packing": "GPU packing", "bestfit": "Best-fit",
-             "mixsched": "MixSched whole-GPU frag score", "fgd": "FGD (re-implemented)"}
+             "mixsched": "MixSched whole-GPU frag score", "fgd": "FGD"}
     curves = {}
     for p in pols:
         prs = [r for r in rs if r["policy"] == p]
@@ -136,6 +208,9 @@ if os.path.exists(fg):
             md.append(f"| {label[p]} | {at(p,80):.1f}% | {at(p,90):.1f}% | {at(p,100):.1f}% | {at(p,120):.1f}% |")
         if "fgd" in curves:
             best = min((at(p, 100), p) for p in curves if p != "fgd")
+            by = {p: {r["seed"]: next(pt["unallocated_pct"] for pt in r["points"] if round(pt["arrived_pct"]) == 100) for r in rs if r["policy"] == p} for p in curves}
+            md += ["", "Range over seeds at 100% arrived: " + "; ".join(f"{label[p]} {min(v.values()):.1f} to {max(v.values()):.1f}" for p, v in by.items())
+                   + f". All policies get the same task sequence per seed; FGD is lowest in {sum(all(by['fgd'][s] < by[p][s] for p in by if p != 'fgd') for s in by['fgd'])} of {len(by['fgd'])} seeds."]
             md += ["", f"At 100% arrived, FGD leaves {at('fgd',100):.1f}% unallocated against {best[0]:.1f}% for the best baseline ({label[best[1]]}): "
                    f"{100*(1-at('fgd',100)/best[0]):.0f}% less capacity wasted.", ""]
 

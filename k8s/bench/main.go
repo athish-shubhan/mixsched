@@ -128,10 +128,16 @@ func main() {
 		return
 	}
 	if *clean {
-		cleanPods(ctx, cs, ns)
+		if err := cleanPods(ctx, cs, ns); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 
+	// Pods left from the run before would be counted as this run's.
+	if left, err := cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{Limit: 1}); err != nil || len(left.Items) > 0 {
+		log.Fatalf("namespace %s is not empty (%v): run with -clean first", ns, err)
+	}
 	res := result{Scheduler: *label, Nodes: *nodes, GPUs: int64(*nodes) * *perNode, TargetFillFrac: *fill}
 	before := scrape(*metricsURL)
 
@@ -261,6 +267,11 @@ func main() {
 	res.AttemptMs = histDelta(before, after, "scheduler_scheduling_attempt_duration_seconds", `result="scheduled"`)
 	res.ScoreMs = histDelta(before, after, "scheduler_framework_extension_point_duration_seconds", `extension_point="Score"`)
 
+	// Every bound pod must be one this scheduler bound during this run.
+	if n := int64(math.Round(res.AttemptMs["count"])); n != res.PodsBound {
+		log.Fatalf("%d pods are bound but the scheduler reports %d successful attempts: the result is not valid", res.PodsBound, n)
+	}
+
 	// Placement quality from the bound pods.
 	used := map[string]int64{}
 	pl, err := cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
@@ -389,16 +400,24 @@ func createNodes(ctx context.Context, cs *kubernetes.Clientset, n int, perNode i
 	log.Printf("created %d nodes", n)
 }
 
-func cleanPods(ctx context.Context, cs *kubernetes.Clientset, ns string) {
+// cleanPods deletes every pod. DeleteCollection can stop part of the way on a
+// request timeout, so it is repeated until the namespace is empty.
+func cleanPods(ctx context.Context, cs *kubernetes.Clientset, ns string) error {
 	zero := int64(0)
-	cs.CoreV1().Pods(ns).DeleteCollection(ctx, metav1.DeleteOptions{GracePeriodSeconds: &zero}, metav1.ListOptions{})
-	for i := 0; i < 120; i++ {
+	var last error
+	for deadline := time.Now().Add(10 * time.Minute); time.Now().Before(deadline); time.Sleep(time.Second) {
+		if err := cs.CoreV1().Pods(ns).DeleteCollection(ctx, metav1.DeleteOptions{GracePeriodSeconds: &zero}, metav1.ListOptions{}); err != nil {
+			last = err
+		}
 		pl, err := cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{Limit: 1})
 		if err == nil && len(pl.Items) == 0 {
-			return
+			return nil
 		}
-		time.Sleep(time.Second)
+		if err != nil {
+			last = err
+		}
 	}
+	return fmt.Errorf("pods are left in namespace %s: %v", ns, last)
 }
 
 // --- Prometheus text parsing (histograms only)

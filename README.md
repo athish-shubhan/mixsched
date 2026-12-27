@@ -1,143 +1,62 @@
 # MixSched
 
-GPU scheduling for mixed training, evaluation and inference work, in two
-planes:
+GPU scheduling for mixed training, evaluation and inference work: a **trace-driven simulator** that replays the public Acme job logs of Shanghai AI Lab's LLM clusters (Hu et al., NSDI '24) under five strategies (strict FIFO, bin packing, lending idle inference GPUs with spreading or with bin packing, MixSched) plus FGD's fragmentation experiment on the Alibaba GPU trace v2023, and a **kube-scheduler v1.34.2 plugin** (eval-first QueueSort, fragmentation-aware Score, PreFilter + Permit gang scheduling).
+MixSched is eval-first ordering, fragmentation-aware placement, eval GPU sharing and adaptive batching, lending idle inference GPUs only to evals expected to finish before forecast demand returns, and checkpoint-aware reclaim; each can be switched off.
 
-- a **trace-driven simulator** that replays the public Acme job logs from
-  Shanghai AI Lab's LLM clusters (Hu et al., NSDI '24) under four policies
-  (strict FIFO, best-effort FIFO with bin packing, a Kueue-style model, and
-  MixSched), plus FGD's fragmentation experiment on the Alibaba GPU trace
-  v2023;
-- a **Kubernetes scheduler-framework plugin** compiled into kube-scheduler
-  v1.34.2 (eval-first QueueSort, fragmentation-aware Score, PreFilter +
-  Permit gang scheduling), benchmarked on a local control plane with up to
-  5,000 KWOK fake GPU nodes.
+**Real job traces, simulated clusters.** Job sizes, types, submit times and runtimes are Acme's; placement, queueing, sharing, preemption and the inference fleet are simulated or synthetic. Model: [`docs/DESIGN.md`](docs/DESIGN.md). All tables: [`results/SUMMARY.md`](results/SUMMARY.md).
 
-MixSched combines eval-first ordering, fragmentation-aware placement, eval
-GPU sharing and adaptive batching, an inference pool that lends idle GPUs
-only to evaluations that will finish before forecast demand returns, and
-checkpoint-aware reclaim. Every mechanism can be switched off for ablation.
+## Result: MixSched beats plain bin packing, but a simpler policy makes training jobs wait less
 
-**Real job traces, simulated clusters.** Job sizes, types, submit times and
-runtimes come from Acme; placement, queueing, sharing and preemption are
-simulated, and the inference fleet is synthetic (Acme has none). KWOK nodes
-are simulated nodes: pods bind but never run. Model and limits:
-[`docs/DESIGN.md`](docs/DESIGN.md). Tables:
-[`results/SUMMARY.md`](results/SUMMARY.md).
+Lending idle inference GPUs to any job and packing tightly gives about half of MixSched's training slowdown (evals wait less on one window and about the same on the other) †. Its price is killing jobs when inference takes the GPUs back: about 1,000 to 2,000 GPU-hours lost in two weeks, against about 1 †.
+† depends on MixSched or lending runs **measured before four simulator fixes of 25 Dec; not re-measured** (see Limits).
 
-## Results
+Two busy Seren fortnights on 200 general nodes plus a 48-node inference pool (Seren had 286 nodes; fewer raise the load). 10 replays with every submit time moved 0 to 60 s, same shifts for every policy. Median (lowest to highest):
 
-### Trace replay: Acme (simulated)
+| | eval queue p99, h | training queue p99, h | training slowdown | GPU-h lost | inference SLO |
+|---|---|---|---|---|---|
+| **days 112-126** (164,525 GPU jobs) | | | | | |
+| bin packing | 6.2 (2.8 to 9.6) | 5.9 (3.2 to 8.3) | 46 (31 to 62) | 0 | 99.99% |
+| lending + bin packing † | 2.0 (0.4 to 2.3) | 1.6 (0.7 to 2.1) | 13 (5 to 20) | 2,081 (1,272 to 2,666) | 99.65% |
+| MixSched † | 1.8 (1.7 to 1.9) | 6.1 (2.4 to 6.4) | 29 (23 to 31) | 1 (0 to 2) | 99.99% |
+| **days 84-98** (50,963 GPU jobs) | | | | | |
+| bin packing | 3.3 (2.4 to 3.9) | 0.7 (0.6 to 0.8) | 8.8 (8.4 to 9.8) | 0 | 100% |
+| lending + bin packing † | 0.9 (0.3 to 1.2) | 0.3 (0.3 to 0.3) | 2.7 (2.5 to 2.8) | 971 (805 to 1,187) | 99.64% |
+| MixSched † | 1.3 (1.0 to 1.7) | 0.5 (0.5 to 0.6) | 6.2 (5.7 to 6.5) | 0 (0 to 1) | 100% |
 
-Each cell is one deterministic replay of one trace window (no repeated runs), so small differences between policies are not significant; the ablation notes below say which effects held on both windows.
+Training slowdown is (finish - submit) / runtime, averaged over jobs; most of it comes from jobs under a minute, so read it as a ranking. Beating plain bin packing is mainly lending: bin packing keeps the 48 inference nodes reserved.
 
-Seren, days 112-126 (the most evaluation-heavy two weeks: 164,525 GPU
-jobs). The real cluster had 286 nodes; shrinking it to 240 and 200 raises
-the load. At 286 and 240 nodes MixSched and binpack keep every queue near
-zero (strict FIFO's eval p99 already reaches 15 minutes at 240), while the
-Kueue-style policy fragments nodes (0.56 to 0.68 of free GPUs stranded) and
-makes training gangs wait. At 200 nodes (about 82%
-effective utilization):
+![Spread over 10 replays; MixSched and lending rows predate the 25 Dec simulator fixes](results/jitter.png)
 
-| | eval queue p99 | training queue p99 | training JCT slowdown | fragmentation | GPU-h lost to reclaim | inference SLO |
-|---|---|---|---|---|---|---|
-| strict FIFO | 15.6 h | 15.8 h | 425 | 0.52 | 0 | 100% |
-| binpack | 2.9 h | 3.0 h | 32.4 | 0.39 | 0 | 100% |
-| Kueue-style | 2.6 h | 2.8 h | 42.0 | 0.75 | 280 | 99.65% |
-| **MixSched** | **1.7 h** | **1.6 h** | **17.9** | **0.24** | 11 | 100% |
+Five statements fixed before the first shifted replay, each needing 9 of 10 replays on both windows (all †):
 
-On the second window (Seren days 84-98, 200 nodes) MixSched's eval p99 is
-1.3 h against 2.6 h (binpack) and 6.0 h (Kueue-style), and its mean training
-slowdown 6.2 against 9.7 and 12.4. Effective utilization is within about one
-point of the other policies: the work is fixed by the trace, so the gains are
-in who waits, not in how much gets done.
+| statement | days 112 / 84 | |
+|---|---|---|
+| MixSched has a lower eval queue p99 than bin packing | 10 / 10 | pass |
+| MixSched has a lower training slowdown than bin packing | 10 / 10 | pass |
+| leases lower the GPU-hours lost (near true by construction) | 10 / 10 | pass |
+| fragmentation-aware placement lowers the training slowdown | 7 / 10 | **fail** |
+| MixSched has a lower training slowdown than lending + bin packing | 0 / 0 | **fail** |
 
-![Seren days 112-126](results/seren_days112.png)
+One mechanism off at a time (all †):
 
-(Zero delays are drawn at 1 s on the log scale.)
+- **Leases** do the most: without them reclaim kills about 1,300 to 2,100 GPU-hours of work. **Predictive reclaim:** SLO 99.99% or better with it, 99.6% without (one replay per window). Both are close to true by construction: the simulator gives them exact runtimes and exact future demand.
+- **Lending only to evals is a mistake:** letting any job borrow gave a lower training slowdown in all 20 replays and lost at most 3.4 GPU-hours. The default is unchanged because it was the design tested.
+- **Eval-first ordering** shortens the eval queue clearly on one window only and raised training slowdown in 19 of 20 replays. **Sharing** is unsettled: on days 112-126 it lowers slowdown with shifted submit times (29 against 49) and raises it with the original ones (25 against 14). **Batching** changed little on one window and nothing on the other. **Fragmentation-aware placement** always lowers fragmentation but lengthened the eval queue in every replay on days 112-126.
 
-**What the ablations say** (200 nodes, one mechanism changed at a time, both
-windows):
+**Not validated: queueing on the real cluster.** At its 286 nodes the simulator shows almost no waiting, while the trace records an eval queue p99 of 1.2 h and mean training slowdown of 3.4 and 5.4. Compare policies; do not read predictions. An earlier README compared single replays, had no lending + bin packing row and called MixSched the best.
 
-- consistent on both windows: **fragmentation-aware placement** (without it,
-  fragmentation rises 3-5x and training slowdown roughly doubles) and **lease-aware
-  lending** (without it, reclaim preempts 15 to 7,255 borrowers and wastes
-  1,191 to 2,171 GPU-hours, against 3 to 11);
-- **EASY reservation** for blocked gangs lengthened training queues on both
-  windows, so it is off by default;
-- **predictive reclaim** is what keeps the inference SLO at 100% (99.6%
-  without it) on both windows;
-- eval-first ordering, sharing and batching help on one window and are
-  neutral or slightly negative on the other. The cluster
-  dynamics are sensitive at this load (a small change reorders thousands of
-  jobs), so two windows are not enough to rank them.
+**Fractional GPUs and the real scheduler.** FGD's workload-inflation experiment (Weng et al., ATC '23, simulated): at 100% requested capacity FGD leaves 5.3% of GPUs unallocated against 7.7% for the best baseline (best-fit) and is lowest in all 10 seeds; MixSched's own score (8.4%) is no better than plain packing, as it models whole GPUs.
+On 1,000 KWOK fake nodes (one 2-vCPU VM; pods bind but never run) the default scheduler stops at 55.4% GPU allocation, bin packing and MixSched reach 90.1%, MixSched places no better than bin packing and throughput ranges overlap (252 and 235 pods/s). The gang code changed after these runs and has not been compiled into kube-scheduler or timed since.
 
-The Kalos window (days 46-60, 95% of GPU time in pretraining gangs) produced
-no queueing at any size tested; all policies tie there, which shows MixSched
-costs nothing when the cluster is not contended.
+## Limits
 
-### Fractional GPUs: FGD on the Alibaba GPU trace v2023 (simulated)
-
-FGD's workload-inflation experiment (Weng et al., ATC '23) re-run on the
-public `openb` trace: tasks sampled with replacement (shared-GPU, whole-GPU
-and CPU-only) and placed one at a time on the 1,213 GPU nodes (6,212 GPUs),
-no departures, 10 sampling seeds. Share of GPU capacity left unallocated:
-
-| policy | at 90% of capacity requested | at 100% | at 120% |
-|---|---|---|---|
-| random | 14.5% | 13.4% | 12.6% |
-| GPU clustering | 14.8% | 14.7% | 14.6% |
-| GPU packing | 10.6% | 10.5% | 10.3% |
-| best-fit | 10.3% | 10.2% | 10.0% |
-| MixSched's whole-GPU fragmentation score | 10.6% | 10.5% | 10.4% |
-| dot-product | 13.5% | 7.9% | 6.0% |
-| **FGD (re-implemented)** | **10.1%** | **5.0%** | **4.9%** |
-
-![FGD inflation](results/fgd_inflation.png)
-
-FGD leaves 36% less capacity unallocated than the best baseline at 100%
-requested (5.0% vs 7.9% for dot-product), in the direction and range of the
-paper's "up to 49%". **MixSched's own score is no better than plain packing
-here** (10.5% both): it models whole GPUs, so it cannot see how a shared
-task's fraction of a GPU strands the rest of that GPU. On Acme, which has
-only whole-GPU jobs, that model is enough; for fractional work FGD's
-per-GPU fragment measure is what is needed.
-
-### Real control plane: kube-scheduler on KWOK nodes (measured; nodes simulated)
-
-kube-apiserver, kube-scheduler v1.34.2 (with the plugin compiled in), etcd
-and KWOK, all built from source and sharing one 2-vCPU VM with the benchmark
-client. Each run fills the cluster to 90% of its GPUs with one job mix (55%
-single-GPU evals, small training jobs, 1-8-node gangs of 8-GPU pods). Three
-seeds at 1,000 nodes, one at 5,000 (the remaining 5,000-node seeds were not
-run):
-
-| nodes | scheduler | pods/s | attempt p50 / p99 | Score p99 | GPU allocation | whole 8-GPU nodes left | unscheduled pods |
-|---|---|---|---|---|---|---|---|
-| 1,000 | default (spread) | 168 | 29 / 524 ms | 8.4 ms | 55.4% | 0 | 347 |
-| 1,000 | GPU bin packing | 235 | 55 / 689 ms | 7.8 ms | 90.1% | 99 | 0 |
-| 1,000 | **MixSched** | **252** | 71 / 706 ms | 6.1 ms | 90.1% | 99 | 0 |
-| 5,000 | default (spread) | 70 | 44 / 510 ms | 11.5 ms | 57.1% | 0 | 1,645 |
-| 5,000 | GPU bin packing | 121 | 56 / 810 ms | 9.8 ms | 84.9% | 0 | 255 |
-| 5,000 | **MixSched** | **160** | 92 / 1,023 ms | 9.7 ms | 90.0% | 13 | 0 |
-
-- **Spreading strands gangs.** The default scheduler leaves no whole node
-  free, so 8-GPU gang members cannot fit and the cluster stops at 55-57% GPU
-  allocation. MixSched placed every pod at both sizes, including all gangs.
-- **Attempt latency is higher for MixSched by design**: kube-scheduler records
-  it after the binding cycle, so it includes a gang member's Permit wait for
-  the rest of its gang. The plugin's own cost is small (Score p99 6-10 ms for
-  all score plugins of the profile).
-- **Fidelity.** On the same job sequence, the simulator's placement matches
-  the real scheduler exactly at 1,000 nodes (fragmentation 0.004 and 99 whole
-  nodes for both packing policies, 1.000 and 0 for spreading). At 5,000 nodes
-  it does not: the simulator keeps 500 whole nodes, kube-scheduler 0
-  (binpack) and 13 (MixSched). kube-scheduler scores only a sample of feasible
-  nodes, 50% minus 1% per 125 nodes (42% of 1,000, 10% of 5,000), from a
-  rotating start, so any scorer sees a 500-node window and packing degrades
-  into spreading across windows. None of the profiles set
-  `percentageOfNodesToScore`; setting it to 100 is the obvious next run and was
-  not done.
+- Four simulator bugs are **fixed in code on 25 Dec; numbers not re-measured**: restart overhead stacked on repeat preemption, eval and training queue p99 each ignored the wait and redone work after a kill (flattering lending + bin packing), and leases could run up to 300 s past predictive reclaim.
+- Leases and reclaim know runtimes and inference demand exactly, so the lease and predictive-reclaim results are close to true by construction.
+- The one closed-form check is M/M/1 (mean wait within 5%: 397 s against 400 s). An M/M/64 run missed the same 5% mark on 5 seeds (4.55 s against 4.85 s); 40 seeds gave 4.79 s. At this load 5 seeds have a standard error of about 4.5%, so that mark was too tight for 5 seeds. On 64 servers 20,000 waits match the first-come-first-served recursion exactly. Gangs, sharing and lending have no exact reference.
+- A scheduling pass looks at no more than 3,000 pending runs, evals first under MixSched. Whether that ever hid training jobs was not counted, so MixSched's training wait may be partly an artefact.
+- No fairness or anti-starvation rule (every named policy runs without a reservation), so wide gangs can be overtaken indefinitely.
+- Sharing slows only the joining eval, by an assumed 1.3x with no measured source. MIG is not modelled.
+- Not on Kubernetes: lending, leases, reclaim, running pods, more than 1,000 nodes, Kueue, native gang scheduling. A gang is not guaranteed to bind whole. CI does not run the KWOK benchmark.
 
 ## Quick start
 
@@ -147,44 +66,12 @@ cp /tmp/AcmeTrace/data/job_trace/trace_*.csv data/
 go build -o bin/mixsched ./cmd/mixsched && go test -race ./...
 
 ./bin/mixsched -trace data/trace_seren.csv -from-day 112 -days 14 -nodes 200 \
-    -policies fifo,binpack,kueue,mixsched,mixsched-nofrag,mixsched-nolease
+    -policies fifo,binpack,kueue-binpack,mixsched,mixsched-nofrag,mixsched-nolease
 ./bin/mixsched fgd -seeds 10 -out results/fgd.jsonl     # Alibaba v2023 (data/alibaba is included)
-bench/run_all.sh      # every simulator result in results/ (about 40 minutes)
+bench/run_all.sh      # every simulator result in results/ (hours: 180 of the replays have shifted submit times)
 
 bench/k8s/build.sh    # kube-apiserver, kubectl, kube-scheduler + plugin, driver (Kubernetes v1.34.2 checkout)
 bench/k8s/fetch.sh    # etcd 3.6.4 and KWOK 0.7.0 from source
 bench/k8s/run.sh      # KWOK benchmark and the simulator side of the fidelity check (about 40 minutes)
 python3 bench/plot.py results/runs.jsonl results
 ```
-
-## Layout
-
-```
-trace/          Acme CSV loader (types, gangs, runtimes, windows), Alibaba v2023 loader
-sim/            cluster, events, placement, sharing, batching, lending, reclaim, metrics; FGD inflation; static fill; tests
-cmd/mixsched/   run policies in parallel, fgd, fill; JSON lines out
-k8s/scheduler/  kube-scheduler with the MixSched plugin (QueueSort, PreFilter, Score, Permit) and its unit tests
-k8s/config/     scheduler profiles: default, binpack, mixsched
-k8s/bench/      KWOK benchmark driver (nodes, job mix, fill, metrics scrape)
-bench/          run_all.sh, plot.py, k8s/ (build, fetch, cluster, run)
-results/        SUMMARY.md, figures, runs.jsonl, fgd.jsonl, k8s.jsonl, fill-*.jsonl
-docs/DESIGN.md  model, policies, the Kubernetes port, metrics, validity threats, design notes
-```
-
-## What is not here
-
-- **Kueue.** No ClusterQueues, cohorts or workload slices were configured.
-  The plugin covers what belongs in kube-scheduler (ordering, placement,
-  gangs); lending inference GPUs, leases and reclaim exist only in the
-  simulator, where they would be Kueue admission and preemption policy.
-- **Running pods.** KWOK pods are bound and never run, so the KWOK numbers
-  measure the control plane (throughput, latency, placement), not job
-  completion, preemption or GPU use.
-- **Departures in the fidelity check**: both sides fill an empty cluster; the
-  dynamic effects measured in the simulator (queueing, reclaim) are not
-  replayed on Kubernetes.
-- **5,000-node seeds 2 and 3, and a run with `percentageOfNodesToScore: 100`**:
-  stopped to finish on time; the 5,000-node rows are one seed.
-- **MIG**: sharing is modelled as MPS (two evals per GPU with a slowdown).
-- **CI scope**: CI builds and tests the simulator module only. The plugin (`k8s/`) needs a Kubernetes v1.34.2 checkout (`bench/k8s/build.sh`), so its unit tests are run there, not in CI.
-- **Upstream**: nothing was contributed to Kueue or scheduler-plugins.
